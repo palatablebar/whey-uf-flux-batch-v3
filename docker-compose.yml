@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18583:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      WHEY_UF_DB_PATH: /tmp/whey_uf_flux_batch.sqlite3
+    restart: unless-stopped

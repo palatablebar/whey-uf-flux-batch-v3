@@ -1,0 +1,17 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whey-uf-flux-batch"
+version = "0.1.0"
+description = "Batch-invariant micro-batch gradient accumulation and fouling drift ledger for whey protein ultrafiltration membranes"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+whey-uf-flux-batch = "whey_uf_flux_batch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
