@@ -8,6 +8,7 @@ import sqlite3
 import threading
 
 from .contracts import (
+    AdmissionRecordReceipt,
     CommitReceipt,
     IdempotencyConflictError,
     LedgerStats,
@@ -28,6 +29,9 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS withdrawn_modules (withdrawal_key TEXT PRIMARY KEY, "
     "batch_key TEXT NOT NULL, housing_id TEXT NOT NULL, revision_id INTEGER NOT NULL, "
     "delta_json TEXT NOT NULL, withdrawn_ts INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS housing_admissions (batch_key TEXT PRIMARY KEY, "
+    "payload_digest TEXT NOT NULL, action TEXT NOT NULL, decision_json TEXT NOT NULL, "
+    "recorded_ts INTEGER NOT NULL)",
 )
 
 
@@ -118,6 +122,7 @@ class MembraneWalStore:
         self, batch_key: str, expected_revision: int, payload_digest: str, sample_count: int,
         summary_state: dict[str, object], scheduler_state: dict[str, object],
         profile_state: dict[str, object], drift_state: dict[str, object], committed_ts: int,
+        admission_state: dict[str, object] | None = None,
     ) -> CommitReceipt:
         """Atomically commit a batch with optimistic revision and idempotency checks."""
         if not batch_key or not batch_key.strip():
@@ -148,11 +153,92 @@ class MembraneWalStore:
                     "INSERT INTO permeate_commits VALUES (?, ?, ?, ?, 'COMMITTED', ?, ?)",
                     (batch_key, next_rev, payload_digest, sample_count, _cjson(summary_state), committed_ts),
                 )
+                if admission_state is not None:
+                    self._conn.execute(
+                        "INSERT INTO housing_admissions VALUES (?, ?, ?, ?, ?)",
+                        (
+                            batch_key, payload_digest, str(admission_state.get("action", "continue")),
+                            _cjson(admission_state), committed_ts,
+                        ),
+                    )
                 self._conn.execute("COMMIT")
                 return CommitReceipt(batch_key, next_rev, payload_digest, sample_count, False, "COMMITTED")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def record_housing_admission(
+        self,
+        batch_key: str,
+        payload_digest: str,
+        action: str,
+        decision_state: dict[str, object],
+        recorded_ts: int,
+    ) -> AdmissionRecordReceipt:
+        """Record a housing ledger-entry decision (including a blocking stop) idempotently."""
+        if not batch_key or not batch_key.strip():
+            raise ValueError("batch_key must be non-empty")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM housing_admissions WHERE batch_key = ?", (batch_key,)
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["payload_digest"]) != payload_digest:
+                        raise IdempotencyConflictError(
+                            f"admission batch_key '{batch_key}' digest conflict"
+                        )
+                    self._conn.execute("COMMIT")
+                    return AdmissionRecordReceipt(
+                        batch_key, str(existing["action"]), True
+                    )
+                self._conn.execute(
+                    "INSERT INTO housing_admissions VALUES (?, ?, ?, ?, ?)",
+                    (batch_key, payload_digest, action, _cjson(decision_state), recorded_ts),
+                )
+                self._conn.execute("COMMIT")
+                return AdmissionRecordReceipt(batch_key, action, False)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_housing_admission(self, batch_key: str) -> dict[str, object] | None:
+        """Return the persisted admission decision for a batch, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT action, decision_json FROM housing_admissions WHERE batch_key = ?",
+                (batch_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {"action": str(row["action"]), "decision": json.loads(str(row["decision_json"]))}
+
+    def integrity_check(self) -> dict[str, object]:
+        """Run SQLite integrity and orphan-reference checks for post-rollback reconciliation."""
+        with self._lock:
+            integrity_row = self._conn.execute("PRAGMA integrity_check").fetchone()
+            pragma_ok = str(integrity_row[0]) == "ok" if integrity_row is not None else False
+            orphan_commits = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM permeate_commits c "
+                    "LEFT JOIN membrane_revisions r ON c.revision_id = r.revision_id "
+                    "WHERE r.revision_id IS NULL"
+                ).fetchone()[0]
+            )
+            orphan_admissions = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM housing_admissions a "
+                    "LEFT JOIN permeate_commits c ON a.batch_key = c.batch_key "
+                    "WHERE c.batch_key IS NULL AND a.action = 'continue'"
+                ).fetchone()[0]
+            )
+            return {
+                "ok": pragma_ok and orphan_commits == 0 and orphan_admissions == 0,
+                "pragma_integrity": str(integrity_row[0]) if integrity_row is not None else "unknown",
+                "orphan_commits": orphan_commits,
+                "orphan_admission_commits": orphan_admissions,
+            }
 
     def record_withdrawal(
         self, withdrawal_key: str, batch_key: str, housing_id: str, expected_revision: int,
@@ -238,7 +324,9 @@ class MembraneWalStore:
                 "SUM(CASE WHEN status='ROLLED_BACK' THEN 1 ELSE 0 END) AS rb_cnt FROM permeate_commits"
             ).fetchone()
             wd = self._conn.execute("SELECT COUNT(*) AS cnt FROM withdrawn_modules").fetchone()
+            adm = self._conn.execute("SELECT COUNT(*) AS cnt FROM housing_admissions").fetchone()
             return LedgerStats(
                 int(rev["head"]), self._journal_mode, int(rev["cnt"]),
                 int(com["ok_cnt"] or 0), int(com["rb_cnt"] or 0), int(wd["cnt"]),
+                int(adm["cnt"] or 0),
             )

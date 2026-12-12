@@ -1,6 +1,7 @@
 """SQLite WAL ledger for membrane revisions, commits, withdrawals, and rollback."""
 
 from .contracts import (
+    AdmissionRecordReceipt,
     CommitReceipt,
     IdempotencyConflictError,
     LedgerStats,
@@ -13,6 +14,7 @@ from .contracts import (
 from .service import MembraneWalStore
 
 __all__ = [
+    "AdmissionRecordReceipt",
     "CommitReceipt",
     "IdempotencyConflictError",
     "LedgerStats",

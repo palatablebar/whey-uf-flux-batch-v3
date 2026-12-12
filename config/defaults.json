@@ -8,6 +8,10 @@
   "polyak_window": 16,
   "quarantine_mad_sigma": 3.5,
   "drift_alert_threshold": 0.35,
+  "admission_min_good_housings": 2,
+  "admission_min_good_samples": 6,
+  "admission_max_fouled_fraction": 0.5,
+  "membrane_check_iterations": 1000,
   "http_host": "127.0.0.1",
   "http_port": 8000,
   "db_path": ":memory:"

@@ -11,6 +11,7 @@ from whey_uf_flux_batch.flux_parity_audit.service import (
     FluxParityAuditor,
     generate_synthetic_uf_lot,
 )
+from whey_uf_flux_batch.membrane_inspection import MembraneInspector
 from whey_uf_flux_batch.membrane_wal_store.contracts import (
     IdempotencyConflictError,
     RevisionConflictError,
@@ -23,9 +24,12 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "description": "Service liveness and active revision"},
     {"method": "GET", "path": "/routes", "description": "Registered HTTP endpoint directory"},
     {"method": "GET", "path": "/api/v1/membranes/state", "description": "Active membrane pipeline state"},
-    {"method": "POST", "path": "/api/v1/membranes/commit", "description": "Commit deterministic telemetry lot"},
+    {"method": "POST", "path": "/api/v1/membranes/commit", "description": "Commit deterministic telemetry lot with housing admission decision"},
+    {"method": "POST", "path": "/api/v1/membranes/admit", "description": "Adjudicate housing continue/stop decision at the ledger entry"},
     {"method": "POST", "path": "/api/v1/membranes/rollback", "description": "Rollback to historical revision"},
+    {"method": "GET", "path": "/api/v1/membranes/reconcile", "description": "Reconcile live state against the active WAL revision snapshot"},
     {"method": "POST", "path": "/api/v1/membranes/parity", "description": "Run six-mode numerical parity check"},
+    {"method": "POST", "path": "/api/v1/membranes/membrane-check", "description": "Run the 1000-check membrane inspection sweep"},
 )
 
 
@@ -35,6 +39,7 @@ class MembraneApiDispatcher:
     def __init__(self, pipeline: WheyUfFluxPipeline) -> None:
         self._pipeline = pipeline
         self._auditor = FluxParityAuditor()
+        self._inspector = MembraneInspector()
 
     def _parse_json_body(self, body: bytes) -> dict[str, Any]:
         if not body:
@@ -74,11 +79,20 @@ class MembraneApiDispatcher:
         if verb == "POST" and path == "/api/v1/membranes/commit":
             return self._handle_commit(body)
 
+        if verb == "POST" and path == "/api/v1/membranes/admit":
+            return self._handle_admit(body)
+
         if verb == "POST" and path == "/api/v1/membranes/rollback":
             return self._handle_rollback(body)
 
+        if verb == "GET" and path == "/api/v1/membranes/reconcile":
+            return (200, self._pipeline.reconcile())
+
         if verb == "POST" and path == "/api/v1/membranes/parity":
             return self._handle_parity(body)
+
+        if verb == "POST" and path == "/api/v1/membranes/membrane-check":
+            return self._handle_membrane_check(body)
 
         return (404, {"error": "not_found", "path": path, "method": verb})
 
@@ -95,6 +109,13 @@ class MembraneApiDispatcher:
             raw_frames = payload.get("frames", [])
             if not isinstance(raw_frames, list):
                 raise ValueError("'frames' must be a list of telemetry objects")
+            alarm_raw = payload.get(
+                "alarm_housing_ids", payload.get("alarmed_housing_ids", [])
+            )
+            if alarm_raw is None:
+                alarm_raw = []
+            if not isinstance(alarm_raw, list):
+                raise ValueError("'alarm_housing_ids' must be a list of housing ids")
             frames = tuple(frame_from_mapping(item) for item in raw_frames)
             result = self._pipeline.commit_lot(
                 batch_key=batch_key,
@@ -103,10 +124,33 @@ class MembraneApiDispatcher:
                 expected_revision=expected_revision,
                 cip_stage=cip_stage,
                 committed_ts=committed_ts,
+                alarm_housing_ids=[str(item) for item in alarm_raw],
             )
             return (200, result)
         except (RevisionConflictError, IdempotencyConflictError) as exc:
             return (409, {"error": type(exc).__name__, "message": str(exc)})
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return (400, {"error": "bad_request", "message": str(exc)})
+
+    def _handle_admit(self, body: bytes) -> tuple[int, dict[str, object]]:
+        try:
+            payload = self._parse_json_body(body)
+            cutoff_ts = int(payload["cutoff_ts"])
+            raw_frames = payload.get("frames", [])
+            if not isinstance(raw_frames, list):
+                raise ValueError("'frames' must be a list of telemetry objects")
+            alarm_raw = payload.get(
+                "alarm_housing_ids", payload.get("alarmed_housing_ids", [])
+            ) or []
+            if not isinstance(alarm_raw, list):
+                raise ValueError("'alarm_housing_ids' must be a list of housing ids")
+            frames = tuple(frame_from_mapping(item) for item in raw_frames)
+            decision = self._pipeline.evaluate_admission(
+                frames,
+                cutoff_ts=cutoff_ts,
+                alarm_housing_ids=[str(item) for item in alarm_raw],
+            )
+            return (200, decision)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return (400, {"error": "bad_request", "message": str(exc)})
 
@@ -146,6 +190,21 @@ class MembraneApiDispatcher:
                 micro_batch_size=int(payload.get("micro_batch_size", 3)),
             )
             return (200, report.to_dict())
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return (400, {"error": "bad_request", "message": str(exc)})
+
+    def _handle_membrane_check(self, body: bytes) -> tuple[int, dict[str, object]]:
+        try:
+            payload = self._parse_json_body(body)
+            iterations = int(payload.get("iterations", 1000))
+            if iterations < 1 or iterations > 100_000:
+                raise ValueError("iterations must lie in [1, 100000]")
+            report = self._inspector.run_checks(
+                iterations=iterations,
+                micro_batch_size=int(payload.get("micro_batch_size", 3)),
+                lot_size=int(payload.get("lot_size", 12)),
+            )
+            return (200 if report.passed else 500, report.to_dict())
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return (400, {"error": "bad_request", "message": str(exc)})
 

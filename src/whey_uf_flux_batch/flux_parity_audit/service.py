@@ -197,6 +197,21 @@ class FluxParityAuditor:
             {"parity_digest": parity.reference_digest, "parity_max_abs_diff": parity.max_abs_diff, "fence_revision": rb.fence_revision},
         )
 
+    def run_membrane_checks(
+        self,
+        iterations: int = 1000,
+        micro_batch_size: int = 3,
+        lot_size: int = 12,
+    ):
+        """Run the thousand-check membrane inspection sweep via the dedicated inspector."""
+        from whey_uf_flux_batch.membrane_inspection.service import MembraneInspector
+
+        return MembraneInspector().run_checks(
+            iterations=iterations,
+            micro_batch_size=micro_batch_size,
+            lot_size=lot_size,
+        )
+
     def run_benchmark(self, items: int = 240, batches: int = 8) -> BenchmarkReport:
         """Benchmark throughput, P95 batch latency, and tracemalloc O(N) peak heap."""
         if items <= 0 or batches <= 0:

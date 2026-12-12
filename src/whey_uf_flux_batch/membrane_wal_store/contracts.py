@@ -55,6 +55,15 @@ class WithdrawalReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class AdmissionRecordReceipt:
+    """Result of recording a housing ledger-entry continue/stop adjudication."""
+
+    batch_key: str
+    action: str
+    replayed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class RollbackReceipt:
     """Result of rolling back ledger state to a historical target revision."""
 
@@ -76,3 +85,4 @@ class LedgerStats:
     committed_batches: int
     rolled_back_batches: int
     withdrawn_modules: int
+    admission_records: int = 0
